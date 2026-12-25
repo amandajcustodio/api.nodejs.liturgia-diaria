@@ -51,10 +51,9 @@ export class MissalleteService {
     ]);
 
     if (pdfMissallete) {
-      return this.attachMeditation({
-        ...pdfMissallete,
-        metadata: pdfMissallete.metadata ?? liturgyMissallete?.metadata
-      });
+      // Dia de semana com folheto próprio (Natal e outras solenidades):
+      // o folheto substitui o Evangelho do dia e a meditação.
+      return this.asFeastBooklet(pdfMissallete, liturgyMissallete);
     }
 
     if (liturgyMissallete) {
@@ -70,7 +69,20 @@ export class MissalleteService {
     throw new NotFoundError("Nao foi possivel encontrar folheto em PDF ou liturgia do dia.");
   }
 
+  private asFeastBooklet(pdfMissallete: Missallete, liturgyMissallete: Missallete | null): Missallete {
+    return {
+      ...pdfMissallete,
+      metadata: pdfMissallete.metadata ?? liturgyMissallete?.metadata,
+      meditation: null
+    };
+  }
+
   private async attachMeditation(missallete: Missallete): Promise<Missallete> {
+    // meditation === null indica folheto de solenidade, que dispensa a meditação.
+    if (missallete.meditation === null) {
+      return missallete;
+    }
+
     try {
       const meditation = await new MeditationService().getByIsoDate(missallete.date);
 
@@ -151,11 +163,17 @@ export class MissalleteService {
     const sundayDateParts = addDays(saturday, 1);
     const sundayIsoDate = formatIsoDate(sundayDateParts);
 
-    const [saturdayMissallete, sundayPdfMissallete, sundayHtmlMissallete] = await Promise.all([
+    const [saturdayHtmlMissallete, saturdayPdfMissallete, sundayPdfMissallete, sundayHtmlMissallete] = await Promise.all([
       liturgyService.getByIsoDate(saturdayIsoDate),
+      pdfService.getByDateParts(saturday),
       pdfService.getByDateParts(sundayDateParts),
       liturgyService.getByIsoDate(sundayIsoDate)
     ]);
+
+    // Sábado com folheto próprio (ex.: Natal num sábado) usa o folheto no lugar da liturgia.
+    const saturdayMissallete = saturdayPdfMissallete
+      ? this.asFeastBooklet(saturdayPdfMissallete, saturdayHtmlMissallete)
+      : saturdayHtmlMissallete;
 
     const sundayMissallete = sundayPdfMissallete
       ? { ...sundayPdfMissallete, metadata: sundayPdfMissallete.metadata ?? sundayHtmlMissallete?.metadata }

@@ -14,6 +14,8 @@ export type Missallete = {
   type: MissalleteType,
   date: string,
   content: string,
+  /** Título do folheto em PDF (ex.: "Natal do Senhor 24 e 25 dez"). */
+  title?: string,
   metadata?: LiturgyMetadata,
   meditation?: MeditationContent | null
 }

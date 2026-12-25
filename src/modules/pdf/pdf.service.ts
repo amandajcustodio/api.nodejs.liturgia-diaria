@@ -9,27 +9,36 @@ import {
   getWeekday
 } from "../../shared/utils/api-date.util";
 import {
-  buildDdMmYyVariants,
-  extractDateDigitTokens,
-  matchesDateFuzzy
+  containsDate,
+  daysBetween,
+  extractBookletDates,
+  normalizeBookletText
 } from "../../shared/utils/pdf-date-match.util";
 
-type PdfSource = {
-  categoryUrl: string,
-  datePattern: "dd.mm.yyyy" | "ddmmyy"
+export type FolhetoListingEntry = {
+  url: string,
+  title: string,
+  /** Mês de publicação, inferido do caminho wp-content/uploads/AAAA/MM das imagens do card. */
+  publishedAround: DateParts | null,
+  dates: DateParts[]
 }
 
-type FolhetoListingEntry = {
-  url: string,
-  title: string
+type CachedListing = {
+  expiresAt: number,
+  promise: Promise<FolhetoListingEntry[] | null>
 }
 
 export class PdfService {
-  private static readonly PDF_SOURCE: PdfSource = {
-    categoryUrl: "https://paroquiasaojosebp.com/categorias/folheto-liturgico/",
-    datePattern: "ddmmyy"
-  };
+  private static readonly CATEGORY_URL = "https://paroquiasaojosebp.com/categorias/folheto-liturgico/";
   private static readonly REQUEST_TIMEOUT_MS = 12000;
+  private static readonly LISTING_CACHE_MS = 5 * 60 * 1000;
+  /**
+   * Folheto de domingo sem data legível só é aceito se publicado (mês do upload,
+   * aproximado para o dia 15) até esta distância do domingo procurado.
+   */
+  private static readonly UNDATED_SUNDAY_MAX_DAYS = 25;
+
+  private static listingCache: CachedListing | null = null;
 
   public async getToday(): Promise<Missallete | null> {
     return this.getByDateParts(getApiTodayDateParts());
@@ -37,8 +46,7 @@ export class PdfService {
 
   public async getNextSunday(): Promise<Missallete | null> {
     const today = getApiTodayDateParts();
-    const dayOfWeek = getWeekday(today);
-    const daysUntilSunday = (7 - dayOfWeek) % 7;
+    const daysUntilSunday = (7 - getWeekday(today)) % 7;
     return this.getByDateParts(addDays(today, daysUntilSunday));
   }
 
@@ -46,43 +54,26 @@ export class PdfService {
     return this.getByDateParts(getDatePartsInTimeZone(new Date(date), API_TIMEZONE));
   }
 
+  /**
+   * Procura na lista da paróquia o folheto da data informada. Serve tanto para
+   * domingos quanto para solenidades em dias de semana (Natal, etc.).
+   */
   public async getByDateParts(date: DateParts): Promise<Missallete | null> {
-    const source = PdfService.PDF_SOURCE;
-    const missallete = await this.getByDatePartsFromSource(date, source);
+    const entries = await this.getListingEntries();
 
-    if (missallete) {
-      return missallete;
-    }
-
-    if (this.isSunday(date) && this.isDateWithinDaysFromToday(date, 2)) {
-      return this.getSundayFallbackByCategory(date, source);
-    }
-
-    return null;
-  }
-
-  private async getByDatePartsFromSource(date: DateParts, source: PdfSource): Promise<Missallete | null> {
-    const formattedDate = this.formatDateForSource(date, source.datePattern);
-
-    const categoryHtml = await this.fetchHtml(source.categoryUrl, source.categoryUrl);
-
-    if (!categoryHtml) {
+    if (!entries?.length) {
       return null;
     }
 
-    const postUrl = this.extractPostUrlByDate(categoryHtml, formattedDate, source.categoryUrl, date);
+    const entry = this.findEntryForDate(entries, date)
+      ?? (this.isSunday(date) ? this.findUndatedSundayEntry(entries, date) : null);
 
-    if (!postUrl) {
+    if (!entry) {
       return null;
     }
 
-    const postHtml = await this.fetchHtml(postUrl, source.categoryUrl);
-
-    if (!postHtml) {
-      return null;
-    }
-
-    const pdfUrl = this.extractFirstPdfUrl(postHtml, source.categoryUrl);
+    const postHtml = await this.fetchHtml(entry.url, PdfService.CATEGORY_URL);
+    const pdfUrl = postHtml ? this.extractFirstPdfUrl(postHtml, entry.url) : null;
 
     if (!pdfUrl) {
       return null;
@@ -91,40 +82,177 @@ export class PdfService {
     return {
       type: "pdf",
       date: formatIsoDate(date),
-      content: pdfUrl
+      content: pdfUrl,
+      title: this.cleanTitle(entry.title)
     };
   }
 
-  private async getSundayFallbackByCategory(date: DateParts, source: PdfSource): Promise<Missallete | null> {
-    const categoryHtml = await this.fetchHtml(source.categoryUrl, source.categoryUrl);
+  /**
+   * Entre os folhetos cujo título/slug contém a data procurada, prefere o mais
+   * específico (menos datas) e, em empate, o mais recente da lista.
+   */
+  public findEntryForDate(entries: FolhetoListingEntry[], date: DateParts): FolhetoListingEntry | null {
+    let best: FolhetoListingEntry | null = null;
 
-    if (!categoryHtml) {
+    for (const entry of entries) {
+      if (!containsDate(entry.dates, date)) {
+        continue;
+      }
+
+      if (!best || entry.dates.length < best.dates.length) {
+        best = entry;
+      }
+    }
+
+    return best;
+  }
+
+  /**
+   * Último recurso para domingos: um folheto "de domingo" cujo título não traz
+   * nenhuma data legível, mas publicado perto daquele domingo. Folhetos com
+   * outra data explícita nunca são usados, evitando mostrar o da semana errada.
+   */
+  private findUndatedSundayEntry(entries: FolhetoListingEntry[], date: DateParts): FolhetoListingEntry | null {
+    if (!this.isDateWithinDaysFromToday(date, 2)) {
       return null;
     }
 
-    const postUrl = this.extractSundayPostUrlFallback(categoryHtml, date, source);
+    return entries.find((entry) => {
+      if (entry.dates.length || !/\bdomingo\b/.test(normalizeBookletText(`${entry.title} ${entry.url}`))) {
+        return false;
+      }
 
-    if (!postUrl) {
-      return null;
+      if (!entry.publishedAround) {
+        return false;
+      }
+
+      return Math.abs(daysBetween(entry.publishedAround, date)) <= PdfService.UNDATED_SUNDAY_MAX_DAYS;
+    }) ?? null;
+  }
+
+  private async getListingEntries(): Promise<FolhetoListingEntry[] | null> {
+    const now = Date.now();
+    const cached = PdfService.listingCache;
+
+    if (cached && cached.expiresAt > now) {
+      return cached.promise;
     }
 
-    const postHtml = await this.fetchHtml(postUrl, source.categoryUrl);
+    const promise = this.fetchHtml(PdfService.CATEGORY_URL, PdfService.CATEGORY_URL)
+      .then((html) => (html ? this.parseListingEntries(html, PdfService.CATEGORY_URL) : null));
 
-    if (!postHtml) {
-      return null;
+    PdfService.listingCache = { expiresAt: now + PdfService.LISTING_CACHE_MS, promise };
+
+    const entries = await promise;
+
+    if (!entries?.length) {
+      // Não guarda falhas em cache: a próxima chamada tenta de novo.
+      PdfService.listingCache = null;
     }
 
-    const pdfUrl = this.extractFirstPdfUrl(postHtml, source.categoryUrl);
+    return entries;
+  }
 
-    if (!pdfUrl) {
-      return null;
-    }
+  public parseListingEntries(html: string, baseUrl: string, reference: DateParts = getApiTodayDateParts()): FolhetoListingEntry[] {
+    const entries: FolhetoListingEntry[] = [];
+    const seenUrls = new Set<string>();
 
-    return {
-      type: "pdf",
-      date: formatIsoDate(date),
-      content: pdfUrl
+    const addEntry = (rawUrl: string, title: string, publishedAround: DateParts | null) => {
+      if (!rawUrl || !/folheto/i.test(rawUrl)) {
+        return;
+      }
+
+      const url = this.toAbsoluteUrl(rawUrl, baseUrl);
+
+      if (seenUrls.has(url) || url.includes("/categorias/")) {
+        return;
+      }
+
+      seenUrls.add(url);
+
+      const slug = this.getSlug(url);
+      const dateReference = publishedAround ?? reference;
+      const dates = extractBookletDates(`${title} ${slug}`, dateReference);
+
+      entries.push({ url, title: title || slug.replace(/-/g, " "), publishedAround, dates });
     };
+
+    // Cada folheto da listagem é um <article> com data-href, título e imagem.
+    for (const articleMatch of html.matchAll(/<article\b[\s\S]*?<\/article>/gi)) {
+      const article = articleMatch[0];
+      const href = /data-href=["']([^"']+)["']/i.exec(article)?.[1]
+        ?? /<a\s[^>]*href=["']([^"']*folheto[^"']*)["']/i.exec(article)?.[1];
+
+      if (!href) {
+        continue;
+      }
+
+      addEntry(href, this.extractArticleTitle(article), this.extractUploadMonth(article));
+    }
+
+    // Fallbacks para mudanças de layout: data-href soltos e JSON-LD.
+    for (const match of html.matchAll(/data-href=["']([^"']+)["']/gi)) {
+      addEntry(match[1] ?? "", "", null);
+    }
+
+    for (const match of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+      try {
+        const parsed = JSON.parse(match[1] ?? "") as Record<string, unknown>;
+        const graphs = Array.isArray(parsed["@graph"]) ? parsed["@graph"] : [parsed];
+
+        for (const graph of graphs) {
+          const items = (graph as { mainEntity?: { itemListElement?: Array<{ url?: string, name?: string }> } })
+            ?.mainEntity?.itemListElement;
+
+          for (const item of Array.isArray(items) ? items : []) {
+            if (typeof item?.url === "string") {
+              addEntry(item.url, typeof item.name === "string" ? item.name : "", null);
+            }
+          }
+        }
+      } catch {
+        // Ignora blocos JSON-LD inválidos.
+      }
+    }
+
+    return entries;
+  }
+
+  private extractArticleTitle(articleHtml: string): string {
+    for (const match of articleHtml.matchAll(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi)) {
+      const title = this.decodeEntities(this.stripTags(match[1] ?? ""));
+
+      if (title && !/^leia mais$/i.test(title) && /folheto/i.test(title)) {
+        return title;
+      }
+    }
+
+    return "";
+  }
+
+  private extractUploadMonth(articleHtml: string): DateParts | null {
+    const match = /wp-content\/uploads\/(\d{4})\/(\d{2})\//i.exec(articleHtml.replace(/\\\//g, "/"));
+
+    if (!match) {
+      return null;
+    }
+
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+
+    return month >= 1 && month <= 12 ? { year, month, day: 15 } : null;
+  }
+
+  private getSlug(url: string): string {
+    try {
+      return decodeURIComponent(new URL(url).pathname).replace(/^\/+|\/+$/g, "");
+    } catch {
+      return url;
+    }
+  }
+
+  private cleanTitle(title: string): string {
+    return title.replace(/^folheto\s+/i, "").trim();
   }
 
   private async fetchHtml(url: string, refererUrl: string): Promise<string | null> {
@@ -190,205 +318,12 @@ export class PdfService {
     console.warn(`[PdfService] ${reason}${statusLabel} url=${url}`);
   }
 
-  private extractPostUrlByDate(
-    html: string,
-    formattedDate: string,
-    baseUrl: string,
-    date: DateParts
-  ): string | null {
-    const listingMatch = this.findPostUrlInListing(html, formattedDate, baseUrl, date);
-
-    if (listingMatch) {
-      return listingMatch;
-    }
-
-    const dateVariants = buildDdMmYyVariants(date);
-
-    for (const variant of dateVariants) {
-      const dataHrefMatch = new RegExp(`data-href=["']([^"']*${variant}[^"']*)["']`, "i").exec(html);
-
-      if (dataHrefMatch?.[1]) {
-        return this.toAbsoluteUrl(dataHrefMatch[1], baseUrl);
-      }
-    }
-
-    const anchorRegex = /<a\s+[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-
-    let match = anchorRegex.exec(html);
-
-    while (match) {
-      const href = match[1] ?? "";
-      const anchorText = this.stripTags(match[2] ?? "");
-      const combinedText = `${href} ${anchorText}`;
-
-      if (
-        dateVariants.some((variant) => combinedText.includes(variant))
-        || extractDateDigitTokens(combinedText).some((token) => matchesDateFuzzy(date, token))
-      ) {
-        return this.toAbsoluteUrl(href, baseUrl);
-      }
-
-      match = anchorRegex.exec(html);
-    }
-
-    for (const variant of dateVariants) {
-      const postUrlMatch = new RegExp(`https?:\\/\\/[^"'\\s>]*${variant}[^"'\\s>]*\\/?`, "i").exec(html);
-
-      if (postUrlMatch?.[0]) {
-        return this.toAbsoluteUrl(postUrlMatch[0], baseUrl);
-      }
-    }
-
-    return null;
-  }
-
-  private parseFolhetoListingEntries(html: string, baseUrl: string): FolhetoListingEntry[] {
-    const entries: FolhetoListingEntry[] = [];
-    const seenUrls = new Set<string>();
-
-    const addEntry = (url: string, title = "") => {
-      if (!url || !/folheto/i.test(url)) {
-        return;
-      }
-
-      const absoluteUrl = this.toAbsoluteUrl(url, baseUrl);
-
-      if (seenUrls.has(absoluteUrl) || absoluteUrl.includes("/categorias/folheto-liturgico")) {
-        return;
-      }
-
-      seenUrls.add(absoluteUrl);
-      entries.push({ url: absoluteUrl, title });
-    };
-
-    const jsonLdRegex = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
-    let jsonLdMatch = jsonLdRegex.exec(html);
-
-    while (jsonLdMatch) {
-      try {
-        const parsed = JSON.parse(jsonLdMatch[1] ?? "") as Record<string, unknown>;
-        const graphs = Array.isArray(parsed["@graph"]) ? parsed["@graph"] : [parsed];
-
-        for (const graph of graphs) {
-          if (!graph || typeof graph !== "object") {
-            continue;
-          }
-
-          const mainEntity = (graph as { mainEntity?: { itemListElement?: Array<{ url?: string }> } }).mainEntity;
-          const items = mainEntity?.itemListElement;
-
-          if (!Array.isArray(items)) {
-            continue;
-          }
-
-          for (const item of items) {
-            if (typeof item?.url === "string") {
-              addEntry(item.url);
-            }
-          }
-        }
-      } catch {
-        // Ignore invalid JSON-LD blocks.
-      }
-
-      jsonLdMatch = jsonLdRegex.exec(html);
-    }
-
-    const dataHrefRegex = /data-href=["']([^"']+)["']/gi;
-    let dataHrefMatch = dataHrefRegex.exec(html);
-
-    while (dataHrefMatch) {
-      addEntry(dataHrefMatch[1] ?? "");
-      dataHrefMatch = dataHrefRegex.exec(html);
-    }
-
-    const headingRegex = /<h2[^>]*class=["'][^"']*elementor-heading-title[^"']*["'][^>]*>([^<]+)<\/h2>/gi;
-    let headingMatch = headingRegex.exec(html);
-
-    while (headingMatch) {
-      const title = this.stripTags(headingMatch[1] ?? "");
-      const dateMatch = /(\d{4,8})\b/.exec(title);
-
-      if (dateMatch?.[1]) {
-        for (const entry of entries) {
-          if (entry.url.includes(dateMatch[1]) || entry.title.includes(dateMatch[1])) {
-            entry.title = title;
-          }
-        }
-      }
-
-      headingMatch = headingRegex.exec(html);
-    }
-
-    return entries;
-  }
-
-  private findPostUrlInListing(
-    html: string,
-    formattedDate: string,
-    baseUrl: string,
-    date: DateParts
-  ): string | null {
-    const normalizedDate = formattedDate.toLowerCase();
-    const dateVariants = buildDdMmYyVariants(date).map((variant) => variant.toLowerCase());
-
-    for (const entry of this.parseFolhetoListingEntries(html, baseUrl)) {
-      const combinedText = `${entry.title} ${entry.url}`;
-      const normalized = this.normalizeText(combinedText);
-
-      const hasExactMatch = entry.url.includes(formattedDate)
-        || normalized.includes(normalizedDate)
-        || dateVariants.some((variant) => entry.url.includes(variant) || normalized.includes(variant));
-
-      if (hasExactMatch) {
-        return entry.url;
-      }
-
-      const dateTokens = extractDateDigitTokens(combinedText);
-
-      if (dateTokens.some((token) => matchesDateFuzzy(date, token))) {
-        return entry.url;
-      }
-    }
-
-    return null;
-  }
-
-  private extractSundayPostUrlFallback(html: string, date: DateParts, source: PdfSource): string | null {
-    const dateVariants = buildDdMmYyVariants(date).map((variant) => variant.toLowerCase());
-    const sundayCandidates: string[] = [];
-
-    for (const entry of this.parseFolhetoListingEntries(html, source.categoryUrl)) {
-      const combinedText = `${entry.title} ${entry.url}`;
-      const normalized = this.normalizeText(combinedText);
-
-      if (!normalized.includes("folheto") || !normalized.includes("domingo")) {
-        continue;
-      }
-
-      const hasExactDateMatch = dateVariants.some((variant) => normalized.includes(variant));
-
-      if (hasExactDateMatch) {
-        return entry.url;
-      }
-
-      const hasFuzzyDateMatch = extractDateDigitTokens(combinedText).some((token) => matchesDateFuzzy(date, token));
-
-      if (hasFuzzyDateMatch) {
-        return entry.url;
-      }
-
-      sundayCandidates.push(entry.url);
-    }
-
-    return sundayCandidates[0] ?? null;
-  }
-
   private extractFirstPdfUrl(html: string, baseUrl: string): string | null {
     const normalizedHtml = html.replace(/\\\//g, "/");
     const pdfAttributeMatchers = [
       /["']source["']\s*:\s*["']([^"']+\.pdf(?:\?[^"']*)?)["']/i,
-      /href=["']([^"']+\.pdf(?:\?[^"']*)?)["']/i
+      /href=["']([^"']+\.pdf(?:\?[^"']*)?)["']/i,
+      /["'](https?:\/\/[^"'\s]+\.pdf(?:\?[^"'\s]*)?)["']/i
     ];
 
     for (const matcher of pdfAttributeMatchers) {
@@ -410,6 +345,15 @@ export class PdfService {
       .trim();
   }
 
+  private decodeEntities(value: string): string {
+    return value
+      .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, "\"")
+      .replace(/&#039;|&apos;/g, "'");
+  }
+
   private decodeJsStringEscapes(value: string): string {
     return value
       .replace(/\\\//g, "/")
@@ -424,37 +368,12 @@ export class PdfService {
     return new URL(this.decodeJsStringEscapes(url), baseUrl).toString();
   }
 
-  private normalizeText(value: string): string {
-    return value
-      .normalize("NFD")
-      .replace(/[\u0300-\u036f]/g, "")
-      .toLowerCase();
-  }
-
   private isSunday(date: DateParts): boolean {
     return getWeekday(date) === 0;
   }
 
   private isDateWithinDaysFromToday(date: DateParts, maxDaysDistance: number): boolean {
-    const today = getApiTodayDateParts();
-    const currentDate = Date.UTC(today.year, today.month - 1, today.day);
-    const targetDate = Date.UTC(date.year, date.month - 1, date.day);
-    const dayDifference = Math.floor((targetDate - currentDate) / (24 * 60 * 60 * 1000));
-
+    const dayDifference = daysBetween(getApiTodayDateParts(), date);
     return dayDifference >= 0 && dayDifference <= maxDaysDistance;
-  }
-
-  private formatDateForSource(date: DateParts, datePattern: PdfSource["datePattern"]): string {
-    const day = String(date.day).padStart(2, "0");
-    const month = String(date.month).padStart(2, "0");
-    const year = String(date.year);
-
-    if (datePattern === "dd.mm.yyyy") {
-      return `${day}.${month}.${year}`;
-    }
-
-    const shortYear = String(date.year % 100).padStart(2, "0");
-
-    return `${day}${month}${shortYear}`;
   }
 }
