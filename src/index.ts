@@ -5,10 +5,7 @@ import { routes } from "./routes/index"
 import { pageNotFoundHandler } from "./middlewares/page-not-found.middleware";
 import { errorHandler } from "./middlewares/error-handler.middleware";
 import { initializeApp } from "firebase-admin/app";
-import {
-  runSundayBookletAvailabilityCheck,
-  runSundayBookletDailyReminders,
-} from "./modules/push/push-cron.service";
+import { runSundayBookletDailyNotifications } from "./modules/push/push-cron.service";
 
 initializeApp();
 const app = express();
@@ -22,18 +19,10 @@ errorHandler(app);
 if (!process.env.VERCEL) {
   app.listen(3000);
 
-  // Local dev: mirror Vercel cron schedules
-  cron.schedule("0 10 * * *", async () => {
+  // Local dev: espelha o cron da Vercel (12:00 UTC = 09:00 em São Paulo)
+  cron.schedule("0 9 * * *", async () => {
     try {
-      await runSundayBookletAvailabilityCheck();
-    } catch {
-      // Silently ignore cron errors to avoid crashing the server
-    }
-  }, { timezone: "America/Sao_Paulo" });
-
-  cron.schedule("0 12 * * *", async () => {
-    try {
-      await runSundayBookletDailyReminders();
+      await runSundayBookletDailyNotifications();
     } catch {
       // Silently ignore cron errors to avoid crashing the server
     }

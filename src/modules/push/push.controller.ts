@@ -1,10 +1,7 @@
 import { NextFunction, Request, Response } from "express";
 import { PushSubscription } from "web-push";
 import { PushService } from "./push.service";
-import {
-  runSundayBookletAvailabilityCheck,
-  runSundayBookletDailyReminders,
-} from "./push-cron.service";
+import { runSundayBookletDailyNotifications } from "./push-cron.service";
 
 export class PushController {
   public static async subscribe(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -36,7 +33,16 @@ export class PushController {
     res.status(200).json({ message: "Inscrição cancelada com sucesso." });
   }
 
+  /**
+   * Rota antiga: versões anteriores do app chamavam ao simplesmente abrir a
+   * tela, o que não significa que o folheto foi baixado. Mantida só para
+   * compatibilidade e não registra nada.
+   */
   public static async markSeen(req: Request, res: Response, next: NextFunction): Promise<void> {
+    res.status(200).json({ message: "Ignorado: use /push/mark-downloaded." });
+  }
+
+  public static async markDownloaded(req: Request, res: Response, next: NextFunction): Promise<void> {
     const { endpoint, sundayIsoDate } = req.body as { endpoint?: unknown; sundayIsoDate?: unknown };
 
     if (!endpoint || typeof endpoint !== "string") {
@@ -49,17 +55,17 @@ export class PushController {
       return;
     }
 
-    await new PushService().markBookletSeen(endpoint, sundayIsoDate);
-    res.status(200).json({ message: "Visualização registrada." });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(sundayIsoDate)) {
+      res.status(400).json({ error: "O campo sundayIsoDate deve estar no formato AAAA-MM-DD." });
+      return;
+    }
+
+    await new PushService().markBookletDownloaded(endpoint, sundayIsoDate);
+    res.status(200).json({ message: "Download registrado." });
   }
 
-  public static async cronBookletCheck(req: Request, res: Response, next: NextFunction): Promise<void> {
-    const result = await runSundayBookletAvailabilityCheck();
-    res.status(200).json(result);
-  }
-
-  public static async cronBookletReminder(req: Request, res: Response, next: NextFunction): Promise<void> {
-    const result = await runSundayBookletDailyReminders();
+  public static async cronBookletDaily(req: Request, res: Response, next: NextFunction): Promise<void> {
+    const result = await runSundayBookletDailyNotifications();
     res.status(200).json(result);
   }
 }
